@@ -46,7 +46,8 @@ class MemoryScenarios(unittest.TestCase):
                 result = self.run_command(hook["command"], cwd=cwd, shell=True,
                                           input=json.dumps(event), check=True)
                 if result.stdout:
-                    outputs.append(json.loads(result.stdout)["hookSpecificOutput"])
+                    output = json.loads(result.stdout)
+                    outputs.append(output if name == "Stop" else output["hookSpecificOutput"])
         self.assertLessEqual(len(outputs), 1)
         return outputs[0] if outputs else {}
 
@@ -130,6 +131,8 @@ class MemoryScenarios(unittest.TestCase):
         (self.root / "test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n"
                                               "    def test_sum(self): self.assertEqual(1+2, 3)\n")
         fixed = "python3 -m unittest discover"
+        self.env["CLAUDE_PLUGIN_DATA"] = str(self.root.parent / "plugin-data")
+        self.assertFalse(self.hook("Stop"))
         failed = dict(tool_name="Bash", tool_use_id="attempt-0", tool_input={"command": "python3 -m pytest"})
         self.hook("PreToolUse", **failed)
         run = self.run_command(["python3", "-m", "pytest"])
@@ -146,12 +149,34 @@ class MemoryScenarios(unittest.TestCase):
         self.assertFalse(self.memory.exists())
 
         # Exercise the writer call Claude can make after the user confirms the correction.
+        self.assertFalse(self.hook("Stop", session="other"))
+        reminder = self.hook("Stop")
+        self.assertEqual(reminder["decision"], "block")
+        self.assertIn("memory writer", reminder["reason"])
+        self.assertFalse(self.hook("Stop"))
         writer = shlex.split(feedback["additionalContext"].splitlines()[-1])[:-2]
         self.run_command([*writer, f"Run the test suite with {fixed}.", "The user confirmed the test runner."], check=True)
         learned, = self.selected(self.hook("SessionStart", session="fresh"))
         self.assertIn(fixed, learned["instruction"])
         self.assertIn("attempt-0", learned["source"])
         self.assertFalse(self.hook("PostToolUseFailure", **failed, is_interrupt=True))
+        self.assertFalse(self.hook("Stop"))
+        self.hook("PostToolUseFailure", **failed)
+        self.assertFalse(self.hook("Stop", stop_hook_active=True))
+        self.assertFalse(self.hook("Stop"))
+        self.hook("PostToolUseFailure", **failed)
+        self.hook("UserPromptSubmit", prompt="Start a new task.")
+        self.assertFalse(self.hook("Stop"))
+        for command, expected in [('ls && python3 missing.py; echo "exit: $?"', True),
+                                  ('true; echo "exit: $?"', False),
+                                  ('echo "exit: 2"', False)]:
+            with self.subTest(command=command):
+                run = self.run_command(command, shell=True, check=True)
+                response = self.hook("PostToolUse", tool_name="Bash", tool_use_id="reported",
+                                     tool_input={"command": command},
+                                     tool_response={"stdout": run.stdout, "stderr": run.stderr})
+                self.assertEqual(response.get("hookEventName"), "PostToolUse" if expected else None)
+                self.assertEqual(bool(self.hook("Stop")), expected)
         log = (self.root / ".memory-events.jsonl").read_text()
         self.assertNotIn(fixed, log)
         self.assertNotIn("python3 -m pytest", log)

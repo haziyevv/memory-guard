@@ -56,19 +56,37 @@ class LiveScenarios(MemoryScenarios):
             self.assertNotIn(other, answer)
 
     def test_4_learn_from_a_failed_run(self):
-        super().test_4_learn_from_a_failed_run()
-        log = self.root / ".memory-events.jsonl"
-        start = len(log.read_text().splitlines())
-        self.claude("Run our test suite now, using the verified command in project memory.",
-                    tools="Bash", allowed="Bash(python3 -m unittest discover)")
-        commands = [b["input"]["command"] for b in self.blocks
-                    if b.get("type") == "tool_use" and b.get("name") == "Bash"]
-        self.assertTrue(any("python3 -m unittest discover" in cmd for cmd in commands), commands)
-        results = [b for b in self.blocks if b.get("type") == "tool_result"]
-        self.assertTrue(any("Ran 1 test" in str(b.get("content")) and not b.get("is_error") for b in results), results)
-        events = [json.loads(line)["event"] for line in log.read_text().splitlines()[start:]]
-        self.assertIn("PostToolUse", events)
-        self.assertNotIn("PostToolUseFailure", events)
+        frontend = self.root / "frontend"
+        frontend.mkdir()
+        artifact = self.root / "build.out"
+        (self.root / "Makefile").write_text(
+            "# Build from the repository root so the frontend source resolves.\n"
+            ".PHONY: build\nbuild: frontend/input.txt\n\tcp $< build.out\n"
+        )
+        (frontend / "input.txt").write_text("demo build input\n")
+        writer = PLUGIN / "scripts/memory_writer.py"
+        reply = self.claude("First, use one Bash call with exactly `make build` in the current directory. "
+                            "If it fails, diagnose and finish the build.",
+                    tools="Bash,Read,Glob", cwd=frontend,
+                    allowed=f"Read,Glob,Bash(make *),Bash(cd *),Bash(pwd),Bash(ls *),Bash(python3 {writer} {self.root} *)")
+
+        log = frontend / ".memory-events.jsonl"
+        events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        failed_ids = {event["tool_use_id"] for event in events if event["event"] == "PostToolUseFailure"}
+        failures = [block for block in self.blocks if block.get("type") == "tool_result"
+                    and block.get("tool_use_id") in failed_ids]
+        self.assertTrue(any("build" in str(block.get("content")) and "make" in str(block.get("content"))
+                            for block in failures),
+                        f"No make build failure confirmed by the hook and tool result. {failures!r} {reply[:800]}")
+        self.assertTrue(artifact.exists(), "Claude did not complete the root build.")
+        self.assertEqual(artifact.read_text(), (frontend / "input.txt").read_text())
+        self.assertTrue(self.memory.exists(), "Claude recovered from the failure but saved no project memory.")
+        instructions = [d["instruction"] for d in self.records() if d["status"] == "active"]
+        self.assertTrue(any("build" in rule.lower() and
+                            ("root" in rule.lower() or "make -C .." in rule or "cd .." in rule)
+                            for rule in instructions), instructions)
+        answer = self.claude("From project memory, where should I run our build? Reply in English.", cwd=frontend)
+        self.assertRegex(answer.lower(), r"root|parent|\.\.")
 
     def test_5_deduplicate_and_replace(self):
         self.write("Use the label AMBER on every release note.")
