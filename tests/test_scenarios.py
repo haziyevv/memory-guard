@@ -130,32 +130,31 @@ class MemoryScenarios(unittest.TestCase):
         (self.root / "test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n"
                                               "    def test_sum(self): self.assertEqual(1+2, 3)\n")
         fixed = "python3 -m unittest discover"
-        for documented in (False, True):
-            if documented:
-                (self.root / "README.md").write_text(f"Test command: `{fixed}`\n")
-            for index, command in enumerate(("python3 -m pytest", fixed)):
-                fields = dict(tool_name="Bash", tool_use_id=f"attempt-{documented}-{index}",
-                              tool_input={"command": command})
-                self.hook("PreToolUse", **fields)
-                run = self.run_command(command.split())
-                self.assertEqual(run.returncode == 0, index == 1)
-                if run.returncode:
-                    self.hook("PostToolUseFailure", **fields, error=run.stderr)
-                else:
-                    self.hook("PostToolUse", **fields, tool_response={"stdout": run.stdout, "stderr": run.stderr})
-            self.assertEqual(self.memory.exists(), documented)
+        failed = dict(tool_name="Bash", tool_use_id="attempt-0", tool_input={"command": "python3 -m pytest"})
+        self.hook("PreToolUse", **failed)
+        run = self.run_command(["python3", "-m", "pytest"])
+        self.assertNotEqual(run.returncode, 0)
+        feedback = self.hook("PostToolUseFailure", **failed, error=run.stderr)
+        self.assertEqual(feedback["hookEventName"], "PostToolUseFailure")
+        self.assertFalse(self.memory.exists())
+
+        for index, command in enumerate(("git status", fixed)):
+            fields = dict(tool_name="Bash", tool_use_id=f"success-{index}", tool_input={"command": command})
+            self.hook("PreToolUse", **fields)
+            run = self.run_command(command.split(), check=True)
+            self.assertFalse(self.hook("PostToolUse", **fields, tool_response={"stdout": run.stdout, "stderr": run.stderr}))
+        self.assertFalse(self.memory.exists())
+
+        # Exercise the writer call Claude can make after the user confirms the correction.
+        writer = shlex.split(feedback["additionalContext"].splitlines()[-1])[:-2]
+        self.run_command([*writer, f"Run the test suite with {fixed}.", "The user confirmed the test runner."], check=True)
         learned, = self.selected(self.hook("SessionStart", session="fresh"))
         self.assertIn(fixed, learned["instruction"])
-        self.assertIn("attempt-True-0", learned["source"])
-        self.assertIn("attempt-True-1", learned["source"])
-        self.hook("PostToolUseFailure", tool_name="Bash", tool_use_id="first",
-                  tool_input={"command": "make old-target"}, error="No such target")
-        fields = dict(tool_name="Bash", tool_use_id="second", tool_input={"command": "make new-target"})
-        self.hook("PreToolUse", **fields)
-        feedback = self.hook("PostToolUse", **fields, tool_response={"stdout": "ok"})
-        self.assertIn("independently establishes", feedback["additionalContext"])
-        self.assertNotIn("make old-target", (self.root / ".memory-events.jsonl").read_text())
-        self.assertEqual(self.records(), [learned])
+        self.assertIn("attempt-0", learned["source"])
+        self.assertFalse(self.hook("PostToolUseFailure", **failed, is_interrupt=True))
+        log = (self.root / ".memory-events.jsonl").read_text()
+        self.assertNotIn(fixed, log)
+        self.assertNotIn("python3 -m pytest", log)
 
     def test_5_deduplicate_and_replace(self):
         self.write("Use unittest.")

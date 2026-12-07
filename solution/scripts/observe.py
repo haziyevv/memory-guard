@@ -1,3 +1,4 @@
+import fcntl
 import json
 import shlex
 import sys
@@ -6,7 +7,6 @@ from pathlib import Path
 
 from memory_io import project_root
 from memory_writer import create_decision, save_decision
-from test_evidence import append_event, save_confirmed_test_command
 
 event = json.load(sys.stdin)
 
@@ -22,28 +22,23 @@ record = {
     "tool_use_id": event.get("tool_use_id"),
 }
 
-append_event(log_file, record, event)
-if "after_failed_tool_use_id" in record:
-    if "test_command" in record and "failed_test_command" in record:
-        try:
-            save_confirmed_test_command(cwd, record, event.get("tool_response"))
-        except (OSError, ValueError) as error:
-            print(f"Test evidence could not be saved: {error}", file=sys.stderr)
-    else:
-        source = (f"Bash in session {record['session_id']} at {record['timestamp']}; "
-                  f"failed {record['after_failed_tool_use_id']}, succeeded {record['tool_use_id']}")
-        writer = Path(__file__).resolve().with_name("memory_writer.py")
-        save_command = shlex.join(["python3", str(writer), str(project_dir), source])
-        context = (
-            "A Bash failure preceded this successful call. If they are related and project "
-            "documentation, configuration or explicit user confirmation independently establishes "
-            "a durable correction, save just that project fact and its reason with the writer. "
-            "Skip transient failures, retries, unrelated successes and previously saved facts. "
-            "Omit secrets and raw output. A sequence alone is insufficient evidence. "
-            f"Command template: {save_command} 'verified project fact' 'confirming evidence'. "
-            "Append --scope DIR if the evidence is directory-specific."
-        )
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context}}))
+with log_file.open("a", encoding="utf-8") as log:
+    fcntl.flock(log, fcntl.LOCK_EX)
+    log.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+if record["event"] == "PostToolUseFailure" and record["tool_name"] == "Bash" and not event.get("is_interrupt"):
+    source = f"Bash failure in session {record['session_id']} at {record['timestamp']}"
+    if record["tool_use_id"]:
+        source += f", call {record['tool_use_id']}"
+    writer = Path(__file__).resolve().with_name("memory_writer.py")
+    save_command = shlex.join(["python3", str(writer), str(project_dir), source])
+    context = (
+        "If resolving this failure reveals a lasting project rule, save it once project evidence "
+        "or the user confirms the correction. Include the reason. Skip transient errors, guesses, "
+        "duplicates, secrets and raw output. Append --scope DIR for a directory-specific rule.\n"
+        f"{save_command} 'verified project fact' 'confirming evidence'"
+    )
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUseFailure", "additionalContext": context}}))
 
 if event["hook_event_name"] == "UserPromptSubmit":
     prompt = event.get("prompt")
