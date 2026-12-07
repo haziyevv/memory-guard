@@ -1,11 +1,12 @@
 {
   "name": "never-say-it-twice",
-  "owner": { "name": "Your name" },
+  "owner": { "name": "haziyevv" },
+  "metadata": { "description": "Memory Guard for Claude Code projects." },
   "plugins": [
     {
       "name": "never-say-it-twice",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "Memory Guard remembers, scopes and enforces project decisions."
     }
   ]
 }
